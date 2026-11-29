@@ -1,0 +1,83 @@
+name: Clustering Benchmark
+
+on:
+  workflow_dispatch:
+    inputs:
+      time_limit:
+        description: "Time limit per run (seconds)"
+        default: "300"
+        required: true
+      fast:
+        description: "Fast mode (datasets up to 2500 points, 30 deep epochs)"
+        type: boolean
+        default: false
+
+jobs:
+  run:
+    name: shard ${{ matrix.shard }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 358              # GitHub's limit is 6 h per job
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install libraries (CPU-only PyTorch)
+        run: |
+          python -m pip install --upgrade pip wheel
+          pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+          while read -r pkg; do
+            [ -z "$pkg" ] && continue
+            pip install "$pkg" || echo "::warning::could not install $pkg"
+          done < requirements.txt
+
+      - name: Run shard ${{ matrix.shard }} / 20
+        timeout-minutes: 340          # leaves time to upload partial results
+        run: |
+          FAST=""
+          if [ "${{ inputs.fast }}" = "true" ]; then FAST="--fast"; fi
+          python run_benchmark.py --shard ${{ matrix.shard }} --num-shards 20 \
+            --workers 4 --time-limit ${{ inputs.time_limit }} --no-dashboard $FAST \
+            2>&1 | grep -E "^\[|runs to do|skip|Done|Error|error" || true
+
+      - name: Upload shard results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: results-shard-${{ matrix.shard }}
+          path: results/
+          if-no-files-found: warn
+
+  merge:
+    needs: run
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install numpy pandas scipy scikit-learn
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: results-shard-*
+          path: shards
+
+      - name: Merge + dashboard
+        run: python merge_results.py shards
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-results
+          path: |
+            results/results.csv
+            results/catalog.json
+            results/dashboard.html
